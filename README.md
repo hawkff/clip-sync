@@ -82,12 +82,16 @@ WantedBy=graphical-session.target
 Then run `systemctl --user enable --now clip-sync`.
 
 The unit starts with `graphical-session.target` and needs `WAYLAND_DISPLAY`
-and `DISPLAY` in the systemd user environment. If your session doesn't start
-the target or export those variables, run these commands when the compositor
-starts:
+and `DISPLAY` in the systemd user environment. If your session sets
+`XAUTHORITY` to point to a custom X11 authority file, the unit needs that
+variable too. If your session doesn't start the target or export the required
+variables, run these commands when the compositor starts:
 
 ```sh
 systemctl --user import-environment WAYLAND_DISPLAY DISPLAY
+if [ -n "${XAUTHORITY:-}" ]; then
+    systemctl --user import-environment XAUTHORITY
+fi
 systemctl --user start clip-sync
 ```
 

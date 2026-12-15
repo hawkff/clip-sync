@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -45,6 +47,13 @@ const (
 	selPrimary
 )
 
+func (s selection) String() string {
+	if s == selPrimary {
+		return "PRIMARY"
+	}
+	return "CLIPBOARD"
+}
+
 // textKey is where a clip keeps its text, always as UTF-8.
 const textKey = "text/plain;charset=utf-8"
 
@@ -74,6 +83,23 @@ func (c clip) equal(other clip) bool {
 		}
 	}
 	return true
+}
+
+// String lists the formats in c with their sizes. The debug log prints it,
+// so it must never include content.
+func (c clip) String() string {
+	if len(c) == 0 {
+		return "nothing"
+	}
+	mimes := c.formats()
+	if _, ok := c[textKey]; ok {
+		mimes = append([]string{textKey}, mimes...)
+	}
+	parts := make([]string, len(mimes))
+	for i, mime := range mimes {
+		parts[i] = fmt.Sprintf("%s (%d bytes)", mime, len(c[mime]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // formats lists the non-text formats in c in a stable order.
@@ -117,9 +143,10 @@ func firstOffered(offered map[string]bool, mimes []string) (string, bool) {
 }
 
 type snapshot struct {
-	known  bool // observed since the clipboard last changed
-	opaque bool // holds content the bridge could not copy
-	data   clip
+	known   bool // observed since the clipboard last changed
+	opaque  bool // holds content the bridge could not copy
+	initial bool // predates the bridge and may only fill an empty clipboard
+	data    clip
 }
 
 // stepKind is what the bridge does after a read or a clear.
@@ -158,6 +185,13 @@ type syncState struct {
 	clipboard [2]snapshot
 }
 
+// startup reads an existing copy while the other clipboard is empty.
+func (s *syncState) startup(from side) uint64 {
+	generation := s.changed(from)
+	s.clipboard[from].initial = true
+	return generation
+}
+
 // changed starts a generation for a new copy on side from.
 func (s *syncState) changed(from side) uint64 {
 	s.generation++
@@ -178,7 +212,7 @@ func (s *syncState) received(from side, generation uint64, data clip) step {
 		return step{}
 	}
 	s.reading = false
-	s.clipboard[from] = snapshot{known: true, data: data}
+	s.clipboard[from] = snapshot{known: true, initial: s.clipboard[from].initial, data: data}
 	other := s.clipboard[1-from]
 	if s.verifying {
 		// The other side holds the newer copy, and data is what it would replace.
@@ -219,6 +253,9 @@ func (s *syncState) failed(from side, generation uint64) step {
 	case s.verifying:
 		s.verifying = false
 		return step{stepPublish, from, other.data}
+	case other.initial:
+		// A new owner arrived during startup. Keep even an unsupported copy.
+		s.unsent[1-from] = false
 	case s.unsent[1-from] && other.known:
 		s.origin = 1 - from
 		return step{stepPublish, from, other.data}

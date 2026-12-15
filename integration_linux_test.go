@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	control "github.com/AvengeMedia/dankgo/wayland/ext_data_control"
+	control "github.com/duxlabs-dev/dux-go/wayland/ext_data_control"
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
 )
@@ -92,7 +92,7 @@ func paste(from side, sel selection, mime string) ([]byte, error) {
 		}
 		cmd = exec.CommandContext(ctx, "wl-paste", args...)
 	} else {
-		cmd = exec.CommandContext(ctx, "xclip", "-selection", x11SelectionName(sel), "-out", "-target", mime)
+		cmd = exec.CommandContext(ctx, "xclip", "-selection", strings.ToLower(sel.String()), "-out", "-target", mime)
 	}
 	// A Wayland source can retain the stdout descriptor after wl-paste exits.
 	cmd.WaitDelay = 100 * time.Millisecond
@@ -146,13 +146,6 @@ func clipboardEmpty(t *testing.T, from side, sel selection) bool {
 	return ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() > 0
 }
 
-func x11SelectionName(sel selection) string {
-	if sel == selPrimary {
-		return "primary"
-	}
-	return "clipboard"
-}
-
 func x11Atom(t *testing.T, conn *xgb.Conn, name string) xproto.Atom {
 	t.Helper()
 	reply, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
@@ -169,7 +162,7 @@ func x11Owner(t *testing.T, sel selection) xproto.Window {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	reply, err := xproto.GetSelectionOwner(conn, x11Atom(t, conn, strings.ToUpper(x11SelectionName(sel)))).Reply()
+	reply, err := xproto.GetSelectionOwner(conn, x11Atom(t, conn, sel.String())).Reply()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,15 +177,17 @@ func clearX11(t *testing.T, sel selection) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	atom := x11Atom(t, conn, strings.ToUpper(x11SelectionName(sel)))
+	atom := x11Atom(t, conn, sel.String())
 	if err := xproto.SetSelectionOwnerChecked(conn, 0, atom, xproto.TimeCurrentTime).Check(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// startBridge runs the bridge and waits until it is ready. It returns the
-// path of the binary, the process, and the path of its log.
-func startBridge(t *testing.T) (string, *testProcess, string) {
+// startBridge runs the bridge with args and waits until it is ready. It
+// returns the path of the binary, the process, and the path of its log. The
+// bridge writes its debug log, so a test that searches the log for clipboard
+// content covers those lines too.
+func startBridge(t *testing.T, args ...string) (string, *testProcess, string) {
 	t.Helper()
 	binary := os.Getenv("CLIP_SYNC_BINARY")
 	if binary == "" {
@@ -210,7 +205,7 @@ func startBridge(t *testing.T) (string, *testProcess, string) {
 			t.Logf("bridge log:\n%s", output)
 		}
 	})
-	cmd := exec.Command(binary)
+	cmd := exec.Command(binary, append([]string{"-debug"}, args...)...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	process := startTestProcess(t, cmd)
 	deadline := time.Now().Add(5 * time.Second)
@@ -232,6 +227,9 @@ func startBridge(t *testing.T) (string, *testProcess, string) {
 }
 
 func TestDesktopBridge(t *testing.T) {
+	// These start bridges of their own, so they run before the shared one.
+	t.Run("startup", testStartup)
+	t.Run("no primary", testNoPrimary)
 	d := &desktop{t: t}
 	d.copy(waylandSide, []byte("initial Wayland"), "text/plain;charset=utf-8")
 	d.await(waylandSide, []byte("initial Wayland"))
@@ -367,9 +365,12 @@ func TestDesktopBridge(t *testing.T) {
 			}
 		}
 	}
-	output, _ := os.ReadFile(logs)
-	if bytes.Contains(output, fresh) {
-		t.Fatal("clipboard payload appeared in logs")
+	output, err := os.ReadFile(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(output, fresh) || bytes.Contains(output, []byte("application/x-private-")) {
+		t.Fatal("clipboard payload or private format name appeared in logs")
 	}
 	process.stop()
 	if process.err != nil {
@@ -422,6 +423,53 @@ func TestCompositorBridge(t *testing.T) {
 	exchange("after focus", waylandSide)
 }
 
+// testStartup starts the bridge while one side holds a copy and the other is
+// empty, as after a restart. The copy must cross.
+func testStartup(t *testing.T) {
+	for _, from := range []side{waylandSide, x11Side} {
+		t.Run(from.String(), func(t *testing.T) {
+			d := &desktop{t: t}
+			mime := "text/plain;charset=utf-8"
+			if from == x11Side {
+				mime = "UTF8_STRING"
+			}
+			data := fmt.Appendf(nil, "copied on %s before startup", from)
+			d.copy(from, data, mime)
+			d.await(from, data)
+			awaitEmpty(t, 1-from, selClipboard)
+			startBridge(t)
+			d.await(1-from, data)
+		})
+	}
+}
+
+// testNoPrimary runs the bridge with -no-primary. The clipboard must sync
+// while each PRIMARY selection stays on its own side.
+func testNoPrimary(t *testing.T) {
+	d := &desktop{t: t}
+	fromWayland, fromX11 := []byte("PRIMARY stays on Wayland"), []byte("PRIMARY stays on X11")
+	cmd := exec.Command("wl-copy", "--foreground", "--primary", "--type", textKey)
+	cmd.Stdin = bytes.NewReader(fromWayland)
+	startTestProcess(t, cmd)
+	awaitFormat(t, waylandSide, selPrimary, "text", fromWayland)
+	awaitEmpty(t, x11Side, selPrimary)
+	startBridge(t, "-no-primary")
+	d.copy(waylandSide, []byte("clipboard from Wayland"), textKey)
+	d.await(x11Side, []byte("clipboard from Wayland"))
+	if !clipboardEmpty(t, x11Side, selPrimary) {
+		t.Fatal("the bridge synced PRIMARY on startup")
+	}
+
+	cmd = exec.Command("xclip", "-selection", "primary", "-in", "-quiet", "-target", "UTF8_STRING")
+	cmd.Stdin = bytes.NewReader(fromX11)
+	startTestProcess(t, cmd)
+	awaitFormat(t, x11Side, selPrimary, "UTF8_STRING", fromX11)
+	d.copy(x11Side, []byte("clipboard from X11"), "UTF8_STRING")
+	d.await(waylandSide, []byte("clipboard from X11"))
+	awaitFormat(t, waylandSide, selPrimary, "text", fromWayland)
+	awaitFormat(t, x11Side, selPrimary, "UTF8_STRING", fromX11)
+}
+
 // focusX11Window maps an X11 window and gives it focus, which makes the
 // compositor bridge the clipboards itself. The returned function closes it.
 func focusX11Window(t *testing.T) func() {
@@ -469,7 +517,7 @@ func testFormats(t *testing.T) {
 		"x-kde-passwordManagerHint": []byte("secret"),
 		"image/png":                 append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{0, 1, 0xfe, 0xff}, 256)...),
 	}
-	ownWayland(t, selClipboard, []string{textKey, "text/html", "text/uri-list", "x-kde-passwordManagerHint", "image/png"}, func(w *wayland, mime string, fd int) {
+	ownWayland(t, selClipboard, []string{textKey, "text/html", "text/uri-list", "x-kde-passwordManagerHint", "image/png", "application/x-private-wayland"}, func(w *wayland, mime string, fd int) {
 		w.serve(fd, fromWayland[mime])
 	})
 	awaitFormat(t, x11Side, selClipboard, "UTF8_STRING", fromWayland[textKey])
@@ -481,6 +529,7 @@ func testFormats(t *testing.T) {
 
 	fromX11 := map[string][]byte{
 		"UTF8_STRING":                  []byte("rich text from X11"),
+		"application/x-private-x11":    []byte("private"),
 		"text/html":                    []byte("<i>rich</i> text from X11"),
 		"x-special/gnome-copied-files": []byte("copy\nfile:///tmp/clip-sync-x11"),
 		"x-kde-passwordManagerHint":    []byte("secret"),
@@ -627,7 +676,7 @@ func ownX11(t *testing.T, sel selection, formats map[string][]byte, respond func
 	if err != nil {
 		t.Fatal(err)
 	}
-	selectionAtom, targets := x11Atom(t, conn, strings.ToUpper(x11SelectionName(sel))), x11Atom(t, conn, "TARGETS")
+	selectionAtom, targets := x11Atom(t, conn, sel.String()), x11Atom(t, conn, "TARGETS")
 	offered := []xproto.Atom{targets}
 	values, names := make(map[xproto.Atom][]byte), make(map[xproto.Atom]string)
 	for name, value := range formats {

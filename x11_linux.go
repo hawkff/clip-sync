@@ -130,8 +130,13 @@ func openX11(b *bridge) (_ *x11, err error) {
 	for _, list := range [][]string{textMIMEs, extraMIMEs, imageMIMEs} {
 		names = append(names, list...)
 	}
-	for _, name := range names {
-		atom, atomErr := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
+	// Send all names before waiting for replies to avoid a round trip per atom.
+	cookies := make([]xproto.InternAtomCookie, len(names))
+	for i, name := range names {
+		cookies[i] = xproto.InternAtom(conn, false, uint16(len(name)), name)
+	}
+	for i, name := range names {
+		atom, atomErr := cookies[i].Reply()
 		if atomErr != nil {
 			return nil, atomErr
 		}
@@ -146,6 +151,9 @@ func openX11(b *bridge) (_ *x11, err error) {
 	for i, name := range []string{"CLIPBOARD", "PRIMARY"} {
 		s := &x.sel[i]
 		s.atom = x.atoms[name]
+		if selection(i) == selPrimary && b.noPrimary {
+			continue
+		}
 		if err = xfixes.SelectSelectionInputChecked(conn, x.window, s.atom, mask).Check(); err != nil {
 			return nil, err
 		}
@@ -330,6 +338,7 @@ func (x *x11) convert(sel selection, target xproto.Atom) error {
 func (x *x11) progress(sel selection) error {
 	done, err := x.readProperty(sel)
 	if err != nil {
+		x.b.debugf("X11 %s: %v", sel, err)
 		return x.targetFailed(sel)
 	}
 	if !done {
@@ -368,8 +377,12 @@ func (x *x11) readProperty(sel selection) (bool, error) {
 	if property.Type != r.valueType || property.Format != r.format || len(r.data)+len(property.Value) > limit {
 		return false, errors.New("invalid INCR chunk")
 	}
+	if !r.incremental {
+		r.data = property.Value
+		return true, nil
+	}
 	r.data = append(r.data, property.Value...)
-	return !r.incremental || len(property.Value) == 0, nil
+	return len(property.Value) == 0, nil
 }
 
 func (x *x11) finishTarget(sel selection) error {
@@ -379,12 +392,17 @@ func (x *x11) finishTarget(sel selection) error {
 			return x.targetFailed(sel)
 		}
 		offered := make(map[string]bool)
+		skipped := 0
 		for offset := 0; offset < len(r.data); offset += 4 {
-			if name, ok := x.names[xproto.Atom(xgb.Get32(r.data[offset:]))]; ok {
+			atom := xproto.Atom(xgb.Get32(r.data[offset:]))
+			if name, ok := x.names[atom]; ok {
 				offered[name] = true
+			} else {
+				skipped++
 			}
 		}
 		r.targets = wanted(offered, x11TextTargets)
+		x.b.debugf("X11 %s: reading %q, unknown targets: %d", sel, r.targets, skipped)
 		if len(r.targets) == 0 {
 			// Nothing to copy; the other clipboard keeps its content.
 			generation := r.generation
@@ -428,6 +446,7 @@ func (x *x11) nextTarget(sel selection) error {
 // because the owner may still write to the old one.
 func (x *x11) targetFailed(sel selection) error {
 	r := x.sel[sel].read
+	x.b.debugf("X11 %s: skipped %s", sel, x.names[r.target])
 	if r.target == x.atoms["TARGETS"] {
 		return x.readFailed(sel)
 	}
@@ -496,6 +515,7 @@ func (x *x11) claim(event xproto.PropertyNotifyEvent) error {
 			return err
 		}
 		if owner.Owner != s.owner {
+			x.b.debugf("X11 %s: the owner changed before the copy arrived", sel)
 			return nil
 		}
 		if len(pending.data) == 0 {
@@ -509,8 +529,10 @@ func (x *x11) claim(event xproto.PropertyNotifyEvent) error {
 			return err
 		}
 		if owner.Owner != x.window {
+			x.b.debugf("X11 %s: another client took the selection first", sel)
 			return nil
 		}
+		x.b.debugf("X11 %s: holds our copy", sel)
 		s.owned, s.owner, s.data, s.ownedTime = true, x.window, pending.data, event.Time
 		s.latinOK = bytes.IndexFunc(pending.data[textKey], func(r rune) bool { return r > 0xff }) < 0
 		x.b.state[sel].copied(x11Side, pending.data)
@@ -548,6 +570,9 @@ func (x *x11) send(e xproto.SelectionRequestEvent) {
 	notify := xproto.SelectionNotifyEvent{Time: e.Time, Requestor: e.Requestor, Selection: e.Selection, Target: e.Target}
 	defer func() {
 		xproto.SendEventChecked(x.conn, false, e.Requestor, 0, string(notify.Bytes())).Check()
+		if x.b.debug {
+			x.b.debugf("X11 %s: paste of %q (atom %d), accepted: %t", x.names[e.Selection], x.names[e.Target], e.Target, notify.Property != 0)
+		}
 	}()
 	sel, ok := x.selectionFor(e.Selection)
 	if !ok {

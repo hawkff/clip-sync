@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AvengeMedia/dankgo/wayland/client"
-	control "github.com/AvengeMedia/dankgo/wayland/ext_data_control"
+	"github.com/duxlabs-dev/dux-go/wayland/client"
+	control "github.com/duxlabs-dev/dux-go/wayland/ext_data_control"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,6 +28,7 @@ type wlOffer struct {
 	proxy   *control.ExtDataControlOfferV1
 	offered map[string]bool
 	own     string
+	skipped int
 }
 
 // wlSelection tracks one Wayland selection: CLIPBOARD or PRIMARY.
@@ -141,12 +142,21 @@ func openWayland(b *bridge) (_ *wayland, err error) {
 				offer.own = e.MimeType
 			case slices.Contains(textMIMEs, e.MimeType), slices.Contains(extraMIMEs, e.MimeType), slices.Contains(imageMIMEs, e.MimeType):
 				offer.offered[e.MimeType] = true
+			default:
+				offer.skipped++
 			}
 		})
 	})
 	w.device.SetSelectionHandler(func(e control.ExtDataControlDeviceV1SelectionEvent) { w.selection(selClipboard, e.Id) })
 	// Compositors with primary selection support send this event once on bind.
 	w.device.SetPrimarySelectionHandler(func(e control.ExtDataControlDeviceV1PrimarySelectionEvent) {
+		if b.noPrimary {
+			// The compositor still announces each offer, and an offer lives until the client destroys it.
+			if e.Id != nil {
+				w.destroyOffer(e.Id)
+			}
+			return
+		}
 		w.primary = true
 		w.selection(selPrimary, e.Id)
 	})
@@ -203,6 +213,7 @@ func (w *wayland) selection(sel selection, proxy *control.ExtDataControlOfferV1)
 	}
 	if s.current != nil && s.marker != "" && s.current.own == s.marker {
 		// Our copy, or a clipboard manager's re-copy that kept our marker type.
+		w.b.debugf("Wayland %s: holds our copy", sel)
 		return
 	}
 	// Any other change ends our copy, so restoring it later syncs as a new copy.
@@ -220,18 +231,18 @@ func (w *wayland) read(sel selection, generation uint64, timeout time.Duration) 
 	var mimes []string
 	if s.current != nil {
 		mimes = wanted(s.current.offered, textMIMEs)
+		w.b.debugf("Wayland %s: reading %q, unknown types: %d", sel, mimes, s.current.skipped)
 	}
 	if len(mimes) == 0 {
 		// Nothing to copy; the other clipboard keeps its content.
 		return w.b.failed(sel, waylandSide, generation, false)
 	}
-	w.receive(sel, generation, s.current.proxy, mimes, timeout)
-	return nil
+	return w.receive(sel, generation, s.current.proxy, mimes, timeout)
 }
 
 // receive requests every wanted format at once, so an owner that writes them
 // in any order cannot stall the transfer.
-func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDataControlOfferV1, mimes []string, timeout time.Duration) {
+func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDataControlOfferV1, mimes []string, timeout time.Duration) error {
 	pipes := make([]*os.File, 0, len(mimes))
 	closePipes := func() {
 		for _, r := range pipes {
@@ -242,8 +253,7 @@ func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDa
 		r, writer, err := os.Pipe()
 		if err != nil {
 			closePipes()
-			w.fail(err)
-			return
+			return err
 		}
 		pipes = append(pipes, r)
 		if err = r.SetReadDeadline(time.Now().Add(timeout)); err == nil {
@@ -252,8 +262,7 @@ func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDa
 		writer.Close()
 		if err != nil {
 			closePipes()
-			w.fail(err)
-			return
+			return err
 		}
 	}
 	ctx, cancel := context.WithCancel(w.b.ctx)
@@ -278,6 +287,7 @@ func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDa
 				}
 				value, err := read(pipes[i], maxClipboardBytes)
 				if err != nil {
+					w.b.debugf("Wayland %s: skipped %s: %v", sel, mime, err)
 					return
 				}
 				mu.Lock()
@@ -295,6 +305,7 @@ func (w *wayland) receive(sel selection, generation uint64, proxy *control.ExtDa
 		case <-ctx.Done():
 		}
 	}()
+	return nil
 }
 
 func (w *wayland) cancelRead(sel selection) {
@@ -364,6 +375,7 @@ func (w *wayland) setSelection(sel selection, data clip) error {
 				unix.Close(e.Fd)
 				return
 			}
+			w.b.debugf("Wayland %s: paste of %q", sel, e.MimeType)
 			payload = value
 		}
 		w.serve(e.Fd, payload)

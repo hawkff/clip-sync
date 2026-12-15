@@ -98,10 +98,23 @@ func TestUnreadableNewerSideGetsUnsentCopy(t *testing.T) {
 	if st := s.failed(x11Side, s.changed(x11Side)); st.kind != stepReread || st.to != waylandSide {
 		t.Fatalf("unread copy was lost: %+v", st)
 	}
-	// Content from before the bridge started is not a copy to send.
-	s = &syncState{}
-	if st := s.failed(x11Side, s.changed(x11Side)); st.kind != stepNone {
-		t.Fatalf("startup content replaced a new copy: %+v", st)
+}
+
+func TestStartupDoesNotReplaceNewUnsupportedCopy(t *testing.T) {
+	for _, from := range []side{waylandSide, x11Side} {
+		for _, read := range []bool{false, true} {
+			var s syncState
+			initial := s.startup(from)
+			if read && !publishes(s.received(from, initial, text("old")), 1-from, text("old")) {
+				t.Fatal("startup copy did not fill an empty clipboard")
+			}
+			if st := s.failed(1-from, s.changed(1-from)); st.kind != stepNone || s.unsent[from] {
+				t.Fatalf("startup content replaced a new copy: %+v", st)
+			}
+			if st := s.received(from, initial, text("late")); st.kind != stepNone {
+				t.Fatalf("late startup read replaced a new copy: %+v", st)
+			}
+		}
 	}
 }
 
@@ -296,6 +309,17 @@ func TestClipFormats(t *testing.T) {
 	want := []string{"text/html", "text/uri-list", "image/png"}
 	if got := c.formats(); !slices.Equal(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestClipStringOmitsContent(t *testing.T) {
+	c := clip{"image/png": []byte("pixels"), textKey: []byte("secret")}
+	want := textKey + " (6 bytes), image/png (6 bytes)"
+	if got := c.String(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := clip(nil).String(); got != "nothing" {
+		t.Fatalf("an empty clipboard printed as %q", got)
 	}
 }
 
